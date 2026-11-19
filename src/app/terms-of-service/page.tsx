@@ -489,6 +489,19 @@ export default function TermsOfServicePage() {
                   A $2.00 surcharge applies to each to-go item.
                 </p>
               </div>
+
+              <div>
+                <h3 className="font-semibold text-white">
+                  Video Surveillance, Photography &amp; Recording
+                </h3>
+
+                <p className="mt-2 text-white/80">
+                  This establishment is under video surveillance for security,
+                  operational and promotional purposes. By entering, you consent
+                  to being recorded or photographed. If you prefer not to appear
+                  in promotional materials, please inform management.
+                </p>
+              </div>
             </section>
 
             <section className="space-y-4">
