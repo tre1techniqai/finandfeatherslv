@@ -88,9 +88,29 @@ test("email recognized after recently accepted alternative", async () => {
   assert.equal(result.previousOutcome, "recently_accepted");
 });
 
-test("bare email is not a deposit email candidate", async () => {
+test("bare email is a deposit email candidate", async () => {
   const result = await invoke("guest@example.com");
+  assert.equal(result.outcome, "DEPOSIT_EMAIL_CANDIDATE");
+});
 
+test("sentence containing email routes as deposit email candidate", async () => {
+  const result = await invoke("Never received. heather_jordan@icloud.com");
+  assert.equal(result.route, "handled");
+  assert.equal(result.outcome, "DEPOSIT_EMAIL_CANDIDATE");
+});
+
+test("sentence email after accepted alternative reaches email processor", async () => {
+  const result = await invoke("Never received. heather_jordan@icloud.com", "recently_accepted");
+  assert.equal(result.outcome, "DEPOSIT_EMAIL_CANDIDATE");
+});
+
+test("multiple different email addresses are not accepted", async () => {
+  const result = await invoke("first@example.com or second@example.com");
+  assert.notEqual(result.outcome, "DEPOSIT_EMAIL_CANDIDATE");
+});
+
+test("malformed email is not accepted", async () => {
+  const result = await invoke("Never received. heather_jordan@icloud");
   assert.notEqual(result.outcome, "DEPOSIT_EMAIL_CANDIDATE");
 });
 

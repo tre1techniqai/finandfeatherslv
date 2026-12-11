@@ -24,16 +24,18 @@ const RESERVATION_FIELDS = [
   "Occasion"
 ];
 
-const RESERVATION_REFERENCE =
-  "[A-Z]{2}-\\d{6}-\\d{3,8}";
-
 const EMAIL_ADDRESS =
   "[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@" +
   "[A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?" +
   "(?:\\.[A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?)+";
 
-const DEPOSIT_EMAIL_PATTERN = new RegExp(
-  `^${EMAIL_ADDRESS}(?:\\s+${RESERVATION_REFERENCE})?$`,
+// Mirror the downstream deposit-email parser's candidate extraction.
+// Classification is not authorization to change a reservation.
+const DEPOSIT_EMAIL_CANDIDATE_PATTERN =
+  /[^\s<>,;:"()]+@[^\s<>,;:"()]+/g;
+
+const COMPLETE_EMAIL_PATTERN = new RegExp(
+  `^${EMAIL_ADDRESS}$`,
   "i"
 );
 
@@ -132,21 +134,24 @@ function isDepositEmailCandidate(body) {
     return false;
   }
 
-  // Supported inputs:
-  //
-  // guest@example.com
-  //
-  // guest@example.com QM-261106-001
-  //
-  // The reservation reference is OPTIONAL.
-  //
-  // An email-only reply must still pass the separate
-  // reservation-scoped attribution process.
-  //
-  // Malformed or ambiguous content is not accepted
-  // by this classification rule.
+  // A single email embedded in ordinary text is a candidate, e.g.
+  // "Never received. guest@example.com". A candidate only forwards
+  // the message SID to the existing secure reservation processor.
+  const candidates = [
+    ...new Set(
+      (normalized.match(DEPOSIT_EMAIL_CANDIDATE_PATTERN) ?? [])
+        .map((value) =>
+          value.replace(/[.!?]+$/u, "").toLowerCase()
+        )
+    )
+  ];
 
-  return DEPOSIT_EMAIL_PATTERN.test(normalized);
+  // Ambiguous or malformed replies are not auto-classified.
+  // Database attribution and actual email persistence are separate.
+  return (
+    candidates.length === 1 &&
+    COMPLETE_EMAIL_PATTERN.test(candidates[0])
+  );
 }
 
 // Deterministic classification only.
