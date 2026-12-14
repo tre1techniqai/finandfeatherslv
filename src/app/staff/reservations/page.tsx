@@ -2,6 +2,7 @@ import { Suspense } from "react";
 import { connection } from "next/server";
 import Link from "next/link";
 import { createClient } from "@supabase/supabase-js";
+import { createHash } from "node:crypto";
 
 import GuestAssistanceActions from "@/components/staff/guest-assistance-actions";
 import CloseReservationButton from "@/components/staff/close-reservation-button";
@@ -36,6 +37,7 @@ type ReservationRequest = {
   id: string;
   customer_phone: string;
   customer_name: string | null;
+  email: string | null;
   reservation_date: string | null;
   reservation_time: string | null;
   party_size: number | null;
@@ -116,6 +118,47 @@ function statusOf(
     : reservation.request_status;
 }
 
+type DepositQueueStage =
+  | "pre_instructions"
+  | "waiting_for_guest_email"
+  | "guest_email_provided"
+  | "waiting_for_deposit_verification"
+  | "invoice_notification_needs_review"
+  | "deposit_stage_unavailable";
+
+function depositStageLabel(stage: DepositQueueStage): string | null {
+  switch (stage) {
+    case "waiting_for_guest_email":
+      return "Waiting for guest email";
+    case "guest_email_provided":
+      return "Guest email provided";
+    case "waiting_for_deposit_verification":
+      return "Waiting for deposit verification";
+    case "invoice_notification_needs_review":
+      return "Invoice notification needs review";
+    case "deposit_stage_unavailable":
+      return "Deposit stage needs review";
+    case "pre_instructions":
+      return null;
+  }
+}
+
+function hasValidGuestEmail(value: string | null): boolean {
+  const email = value?.trim() ?? "";
+  return email.length > 0 &&
+    email.length <= 254 &&
+    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) &&
+    !/[\u0000-\u001F\u007F-\u009F]/u.test(email);
+}
+
+function invoiceRequestId(reservationId: string): string {
+  // Matches the deterministic request ID in the deployed registration RPC.
+  const hex = createHash("md5")
+    .update(`fflv:deposit-payment-link-notification:v1:${reservationId}`)
+    .digest("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 // Display a concise, meaningful description next to
 // the reservation status badge.
 //
@@ -127,6 +170,7 @@ function statusOf(
 // are used to determine the note.
 function workflowNote(
   reservation: ReservationRequest,
+  depositStage: DepositQueueStage | null = null,
 ): string | null {
   const status = statusOf(reservation);
 
@@ -178,6 +222,18 @@ function workflowNote(
       return "Guest email needs correction";
     }
 
+    const depositLabel = depositStage
+      ? depositStageLabel(depositStage)
+      : null;
+
+    if (depositLabel) {
+      return depositLabel;
+    }
+
+    if (depositStage === "pre_instructions") {
+      return "Deposit instructions not yet sent";
+    }
+
     if (
       /\b(received|provided|verified|valid email|replied)\b/.test(
         context,
@@ -222,14 +278,10 @@ function workflowNote(
     return "Guest details need validation";
   }
 
-  // Deposit follow-up.
-  if (
-    reservation.deposit_amount !== null &&
-    reservation.deposit_amount > 0 &&
-    reservation.deposit_status === "pending" &&
-    !reason
-  ) {
-    return "Waiting for deposit verification";
+  // Only persisted reservation-specific evidence may advance a deposit
+  // label. A specific interruption reason takes precedence.
+  if (!reason && depositStage) {
+    return depositStageLabel(depositStage);
   }
 
   // Prefer the actual staff-facing interruption reason
@@ -371,14 +423,16 @@ function ReservationRow({
   archiveOutcome = "unspecified",
   awaitingAvailability = false,
   hasDepositPaymentReply = false,
+  depositStage = null,
 }: {
   reservation: ReservationRequest;
   archiveOutcome?: ArchiveOutcome;
   awaitingAvailability?: boolean;
   hasDepositPaymentReply?: boolean;
+  depositStage?: DepositQueueStage | null;
 }) {
   const status = statusOf(reservation);
-  const note = workflowNote(reservation);
+  const note = workflowNote(reservation, depositStage);
 
   const vip =
     reservation.vip_preference
@@ -786,7 +840,7 @@ async function ProtectedReservationQueue({
   let query = supabase
     .from("reservation_requests")
     .select(
-      "id, customer_phone, customer_name, reservation_date, reservation_time, party_size, occasion, vip_preference, request_status, details_validated, interruption_reason, interruption_stage, deposit_amount, deposit_status, created_at",
+      "id, customer_phone, customer_name, email, reservation_date, reservation_time, party_size, occasion, vip_preference, request_status, details_validated, interruption_reason, interruption_stage, deposit_amount, deposit_status, created_at",
       { count: "exact" },
     );
 
@@ -844,6 +898,115 @@ async function ProtectedReservationQueue({
 
   const reservations =
     (data ?? []) as ReservationRequest[];
+
+  // Compute display-only deposit stages for only the currently visible rows.
+  // requireReservationStaff() already completed before this server-only read.
+  // No protected SMS-operation rows are exposed to the browser.
+  const depositStageById = new Map<string, DepositQueueStage>();
+  const visibleDepositReservations = reservations.filter(
+    (reservation) =>
+      (reservation.request_status === "pending" ||
+        reservation.request_status === "incomplete") &&
+      reservation.details_validated === true &&
+      reservation.deposit_status === "pending" &&
+      reservation.deposit_amount !== null &&
+      reservation.deposit_amount > 0,
+  );
+
+  if (visibleDepositReservations.length > 0) {
+    const ids = visibleDepositReservations.map((reservation) => reservation.id);
+    const supabaseUrl =
+      process.env.SUPABASE_URL ??
+      process.env.NEXT_PUBLIC_SUPABASE_URL;
+    const serviceKey =
+      process.env.SUPABASE_SECRET_KEY ??
+      process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+    if (!supabaseUrl || !serviceKey) {
+      console.error("Deposit queue stage lookup is not configured.");
+      for (const reservation of visibleDepositReservations) {
+        depositStageById.set(reservation.id, "deposit_stage_unavailable");
+      }
+    } else {
+      const admin = createClient(supabaseUrl, serviceKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+
+      const [instructionsResult, invoiceResult] = await Promise.all([
+        admin
+          .from("reservation_notification_events")
+          .select("event_key, notification_status, deposit_decision, twilio_message_sid")
+          .in("event_key", ids.map((id) => `reservation_deposit_decision:${id}`)),
+        admin
+          .from("reservation_guest_contact_sms_operations")
+          .select("reservation_request_id, client_request_id, status, twilio_message_sid")
+          .in("reservation_request_id", ids)
+          .in("client_request_id", ids.map(invoiceRequestId)),
+      ]);
+
+      if (instructionsResult.error || invoiceResult.error) {
+        console.error("Deposit queue stage lookup failed:", {
+          instructionsCode: instructionsResult.error?.code ?? null,
+          invoiceCode: invoiceResult.error?.code ?? null,
+        });
+        for (const reservation of visibleDepositReservations) {
+          depositStageById.set(reservation.id, "deposit_stage_unavailable");
+        }
+      } else {
+        const instructionsByKey = new Map(
+          (instructionsResult.data ?? []).map((row) => [row.event_key, row]),
+        );
+        const invoiceByReservationId = new Map(
+          (invoiceResult.data ?? [])
+            .filter((row) =>
+              row.client_request_id === invoiceRequestId(row.reservation_request_id),
+            )
+            .map((row) => [row.reservation_request_id, row]),
+        );
+        const validSid = /^SM[0-9a-f]{32}$/i;
+
+        for (const reservation of visibleDepositReservations) {
+          const instructions = instructionsByKey.get(
+            `reservation_deposit_decision:${reservation.id}`,
+          );
+          const instructionsSent =
+            instructions?.deposit_decision === "required" &&
+            (instructions.notification_status === "sent" ||
+              instructions.notification_status === "delivered") &&
+            validSid.test(instructions.twilio_message_sid ?? "");
+
+          if (!instructionsSent) {
+            // Do not claim to be awaiting email until instructions are sent.
+            depositStageById.set(reservation.id, "pre_instructions");
+            continue;
+          }
+
+          const invoice = invoiceByReservationId.get(reservation.id);
+          if (invoice) {
+            if (
+              invoice.status === "accepted" &&
+              validSid.test(invoice.twilio_message_sid ?? "")
+            ) {
+              depositStageById.set(
+                reservation.id,
+                "waiting_for_deposit_verification",
+              );
+            } else {
+              // Registered, submitting, uncertain, rejected, or inconsistent.
+              depositStageById.set(
+                reservation.id,
+                "invoice_notification_needs_review",
+              );
+            }
+          } else if (hasValidGuestEmail(reservation.email)) {
+            depositStageById.set(reservation.id, "guest_email_provided");
+          } else {
+            depositStageById.set(reservation.id, "waiting_for_guest_email");
+          }
+        }
+      }
+    }
+  }
 
   // A guest's PAID acknowledgment is display-only evidence, not payment
   // verification. Query only the reservations displayed on this page.
@@ -1537,6 +1700,7 @@ async function ProtectedReservationQueue({
                 <ReservationRow
                   key={reservation.id}
                   reservation={reservation}
+                  depositStage={depositStageById.get(reservation.id) ?? null}
                   hasDepositPaymentReply={depositPaymentReplyIds.has(
                     reservation.id,
                   )}
