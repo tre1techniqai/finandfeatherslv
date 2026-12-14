@@ -12,6 +12,10 @@ const UUID_PATTERN =
 const MAX_BODY_BYTES = 2048;
 const CLOCK_SKEW_SECONDS = 300;
 
+// Feature is off until explicitly enabled in the Vercel environment.
+const STAFF_SMS_FLAG = "RESERVATION_GUEST_ASSISTANCE_STAFF_SMS_ENABLED";
+const STAFF_SMS_PHONE = "RESERVATION_DEPOSIT_STAFF_ALERT_PHONE";
+
 type AlertRequest = {
   from: string;
   to: string;
@@ -110,6 +114,66 @@ function validExistingAlert(value: unknown): value is ExistingAlert {
     typeof record.alert_status === "string" &&
     ["open", "acknowledged", "resolved"].includes(record.alert_status)
   );
+}
+
+function cleanSmsText(value: string, maximum: number): string {
+  return value.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, maximum);
+}
+
+// Submit at most once for each inbound Message SID. A new alert row is the
+// one-time claim; duplicate and concurrent-insert paths never send again.
+// This intentionally has no automatic retry on rejected/uncertain submission.
+async function submitStaffSms(
+  client: ReturnType<typeof twilio>,
+  from: string,
+  guestPhone: string,
+  messageSid: string,
+  guestName: string,
+  reservationReference: string,
+  guestBody: string,
+): Promise<"disabled" | "not_configured" | "accepted" | "uncertain"> {
+  if (process.env[STAFF_SMS_FLAG] !== "true") return "disabled";
+
+  const recipient = process.env[STAFF_SMS_PHONE] ?? "";
+  if (
+    !E164_PATTERN.test(recipient) ||
+    recipient === from ||
+    recipient === guestPhone
+  ) {
+    console.error("Guest assistance staff SMS recipient is not configured.");
+    return "not_configured";
+  }
+
+  const body = [
+    "F&F LV - GUEST TEXT NEEDS ATTENTION",
+    `Guest: ${cleanSmsText(guestName, 80) || "Unknown"}`,
+    `Reservation (conversation link): ${cleanSmsText(reservationReference, 45) || "Unknown"}`,
+    `Guest phone: ${guestPhone}`,
+    `Message: ${cleanSmsText(guestBody, 450) || "[No text body]"}`,
+    "Review Guest Conversation in the Staff Portal.",
+  ].join("\n");
+
+  try {
+    const result = await client.messages.create({
+      from,
+      to: recipient,
+      body,
+    });
+    if (typeof result.sid !== "string" || !MESSAGE_SID_PATTERN.test(result.sid)) {
+      console.error("Guest assistance staff SMS submission was inconclusive.", {
+        inboundMessageSid: messageSid,
+      });
+      return "uncertain";
+    }
+    // Twilio accepted the submission, not necessarily handset delivery.
+    return "accepted";
+  } catch (error) {
+    console.error("Guest assistance staff SMS submission outcome uncertain.", {
+      inboundMessageSid: messageSid,
+      name: error instanceof Error ? error.name : "UnknownError",
+    });
+    return "uncertain";
+  }
 }
 
 export async function POST(request: Request): Promise<NextResponse> {
@@ -263,7 +327,7 @@ export async function POST(request: Request): Promise<NextResponse> {
     // with a reservation belonging to another phone number.
     const { data: linkedReservation, error: reservationError } = await supabase
       .from("reservation_requests")
-      .select("id, customer_phone, created_at")
+      .select("id, customer_phone, customer_name, reservation_reference, created_at")
       .eq("id", ownership.reservation_request_id)
       .maybeSingle();
 
@@ -327,10 +391,26 @@ export async function POST(request: Request): Promise<NextResponse> {
       return fail("Recorded alert could not be verified.", 503);
     }
 
+    // Only the successfully inserted alert may trigger an outbound SMS.
+    // A failed or uncertain Twilio submission is NOT retried automatically.
+    // The existing Staff Portal alert remains the durable source of attention.
+    const staffSms = await submitStaffSms(
+      twilioClient,
+      restaurantPhone,
+      payload.from,
+      payload.messageSid,
+      typeof linkedReservation.customer_name === "string"
+        ? linkedReservation.customer_name : "",
+      typeof linkedReservation.reservation_reference === "string"
+        ? linkedReservation.reservation_reference : "",
+      typeof message.body === "string" ? message.body : "",
+    );
+
     return json({
       success: true,
       alertRecorded: true,
       duplicate: false,
+      staffSms,
       alertId: alert.id,
       reservationId: alert.reservation_request_id,
       status: alert.alert_status,

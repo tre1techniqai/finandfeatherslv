@@ -464,11 +464,24 @@ exports.handler = async function (
       });
     }
 
-    // Preserve suppression of ordinary repeat replies.
+    // A subsequent numeric reply is not a new selection.
+    // Preserve the recently accepted alternative-time state.
+
+    if (isOrphanedNumericReply(body)) {
+      return returnResult(callback, {
+        route: "handled",
+        outcome,
+        previousOutcome: outcome
+      });
+    }
+
+    // A distinct free-form message after acceptance still
+    // requires staff attention. Do not alter the accepted offer.
 
     return returnResult(callback, {
       route: "handled",
-      outcome
+      outcome: "GENERAL_MESSAGE",
+      previousOutcome: outcome
     });
   }
 
